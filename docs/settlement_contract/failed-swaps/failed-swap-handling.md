@@ -7,9 +7,9 @@ The SwiftChain settlement contract supports cross-asset payouts through a config
 
 When a driver prefers to receive an asset different from the original escrow payment asset, the settlement contract attempts to exchange the original asset for the preferred asset.
 
-The settlement implementation includes a fallback path that pays the recipient in the original asset when the router returns an output amount below the required minimum.
+The current implementation includes an original-asset fallback when the router returns an amount below the requested minimum output.
 
-The relevant implementation is located in:
+The implementation is located in:
 
 - `contracts/settlement_contract/lib.rs`
 - `contracts/escrow_contract/lib.rs`
@@ -24,24 +24,22 @@ The main functions involved are:
 
 ## 1. Swap Failure Detection
 
-The settlement contract executes a swap through the configured router using the Soroban `invoke_contract` mechanism.
+The settlement contract executes swaps through the configured router using Soroban contract invocation.
 
-Before executing the swap, the contract:
+Before executing a cross-asset swap, the contract:
 
-1. Validates that the caller is the configured escrow contract.
-2. Validates that the input amount is positive.
-3. Checks the minimum acceptable output amount.
-4. Verifies that the source and destination asset pair is supported.
-5. Calculates an estimated output using `calculate_swap_estimate`.
+1. Validates the caller's authorization.
+2. Verifies that the caller is the configured escrow contract.
+3. Validates the input amount and minimum output.
+4. Checks that the source and destination asset pair is supported.
+5. Calculates an estimated output through `calculate_swap_estimate`.
 6. Transfers the input asset into the settlement contract.
 7. Approves the router to spend the input asset.
 8. Invokes `swap_exact_tokens_for_tokens`.
 
-The contract compares the returned swap amount against `min_amount_out`.
+After the router returns an output amount, the contract compares it with `min_amount_out`.
 
-If the returned amount is lower than the required minimum, the original asset payout fallback is executed.
-
-Conceptually:
+If the returned amount is below the requested minimum, the original-asset fallback is executed.
 
 ```rust
 if amount_out < min_amount_out {
@@ -59,38 +57,40 @@ if amount_out < min_amount_out {
 }
 ```
 
-This fallback prevents a zero or insufficient router output from being treated as a successful preferred-asset payout.
+This prevents an insufficient returned amount from being treated as a successful preferred-asset payout when the minimum output requirement is positive.
 
 ### Important distinction
 
-The current implementation does not catch every possible router execution error.
+The implementation does not explicitly catch all possible router failures.
 
-In particular:
+There are three distinct situations:
 
-- A router that successfully returns an amount below `min_amount_out` reaches the fallback.
-- A router that returns zero reaches the fallback when `min_amount_out` is positive.
-- A router invocation that traps or fails at the Soroban execution level is not explicitly caught by the current implementation.
-- If the initial estimated output is already below `min_amount_out`, the contract rejects the swap before executing the router call.
+- A router successfully returns an amount below a positive minimum: the fallback executes.
+- The estimated output is below the requested minimum: execution is rejected before the router swap.
+- The router invocation traps or fails at the Soroban execution level: there is no explicit catch-and-fallback handler.
 
-Therefore, the fallback should not be interpreted as a guarantee that every AMM liquidity failure or contract execution error will result in an original-asset payout.
+A contract invocation that traps does not automatically continue into the fallback branch.
 
 ## 2. `set_fail_swap` Test Control
 
-The `set_fail_swap` function belongs to the test-only `MockRouter` implementation inside the settlement contract's test module.
+The `set_fail_swap` function is part of the test-only `MockRouter` implementation inside `contracts/settlement_contract/lib.rs`.
 
 It allows tests to simulate a router that cannot produce a usable swap output.
 
-Implementation:
-
 ```rust
-pub fn set_fail_swap(env: Env, should_fail: bool) {
-    env.storage().instance().set(&1u32, &should_fail);
+pub fn set_fail_swap(
+    env: Env,
+    should_fail: bool,
+) {
+    env.storage()
+        .instance()
+        .set(&1u32, &should_fail);
 }
 ```
 
-The mock router stores the failure flag using the instance storage key `1u32`.
+The failure flag is stored under the instance storage key `1u32`.
 
-When the failure flag is enabled, the mock swap function returns zero:
+When enabled, the mock router returns zero from `swap_exact_tokens_for_tokens`:
 
 ```rust
 let should_fail: bool = env.storage()
@@ -103,88 +103,118 @@ if should_fail {
 }
 ```
 
-This control makes it possible to test the settlement fallback without requiring an actual AMM liquidity failure.
-
-Example test setup:
+Example:
 
 ```rust
 MockRouterClient::new(&env, &router_id)
     .set_fail_swap(&true);
 ```
 
-The test then executes a settlement swap with a positive minimum output requirement.
+This control makes it possible to test the insufficient-output fallback without depending on a live AMM.
 
-The returned zero amount triggers the original-asset fallback.
-
-**Note:** `set_fail_swap` is a test utility, not a production settlement administration function.
+**Important:** `set_fail_swap` is a test utility. It is not a production administration function.
 
 ## 3. Original Asset Payout Fallback
 
-When the router returns an output amount below the required minimum, the settlement contract invokes:
+When the router returns an amount below the requested minimum, the settlement contract invokes:
 
 `payout_original_asset`
 
-This helper transfers the original source asset directly to the recipient instead of completing the preferred-asset payout.
+This helper transfers the original source asset directly to the recipient.
 
-The helper calculates the applicable platform FX fee before transferring the funds.
-
-The calculation is:
+It calculates the applicable platform FX fee before transferring the funds.
 
 ```rust
 let fee: i128 = (amount_in * fee_bps as i128) / 10000;
 let net = amount_in - fee;
 ```
 
-The resulting amounts are distributed as follows:
+The distribution is:
 
-- Recipient: Original asset amount minus the platform FX fee.
-- Admin: Platform FX fee, when greater than zero.
+- Recipient: Original input amount minus the platform FX fee.
+- Administrator: Platform FX fee, when greater than zero.
 
 When the configured FX fee is zero, the recipient receives the full original input amount.
 
-This fallback does not convert the funds into the driver's preferred asset.
+The fallback does not convert the original asset into the driver's preferred asset.
 
-## 4. Liquidity Failure Guarantees and Limitations
+## 4. Minimum Output and Fallback Conditions
+
+The fallback depends on the comparison:
+
+```rust
+amount_out < min_amount_out
+```
+
+This condition is important because a zero output is only considered insufficient when the minimum output is greater than zero.
+
+| Router output | Minimum output | Fallback |
+|---:|---:|---|
+| 950 | 900 | No |
+| 500 | 600 | Yes |
+| 0 | 1 | Yes |
+| 0 | 0 | No |
+
+### Escrow integration limitation
+
+The current escrow contract's `payout_driver` helper invokes `execute_settlement_swap` with a minimum output of zero.
+
+Consequently, when the router returns zero through this integration:
+
+1. The settlement contract evaluates `0 < 0`.
+2. The fallback condition is false.
+3. The settlement contract can proceed with a zero output.
+4. The escrow routing helper returns without executing its direct original-asset payout.
+5. The enclosing escrow release flow can continue and mark the escrow as released.
+
+Therefore, the existing fallback test does not establish that a zero-output router response will always trigger fallback during normal escrow release.
+
+A positive minimum output must be supplied for the existing insufficient-output fallback condition to activate.
+
+This is an implementation limitation that should be considered separately from the documentation change.
+
+## 5. Liquidity Failure Guarantees and Limitations
 
 The current implementation provides the following behavior:
 
 | Scenario | Current behavior |
 |---|---|
 | Router returns sufficient output | Preferred-asset payout proceeds |
-| Router returns zero with a positive minimum output | Original-asset fallback |
-| Router returns less than the required minimum | Original-asset fallback |
-| Estimated output is below the minimum | Swap rejected before router execution |
-| Router invocation traps or fails | No explicit fallback handler |
+| Router returns zero with a positive minimum | Original-asset fallback |
+| Router returns less than the minimum | Original-asset fallback |
+| Router returns zero with a zero minimum | Fallback is not triggered |
+| Estimated output is below minimum | Swap rejected before router execution |
+| Router invocation traps | No explicit fallback handler |
 | Same source and destination asset | Direct payout without AMM execution |
 
 The fallback also depends on the settlement contract having sufficient original-asset balance to complete the payout.
 
-Soroban transaction atomicity is important here: if a contract invocation traps, the transaction's state changes are rolled back rather than automatically continuing through the fallback branch.
+Soroban transaction atomicity is important: if a contract invocation traps, state changes in the enclosing transaction are rolled back rather than automatically continuing through the fallback branch.
 
-Consequently, the current code guarantees the fallback for the handled insufficient-return condition, not for arbitrary external contract failures.
+The current implementation therefore provides a fallback for handled insufficient-return conditions, not a universal guarantee against arbitrary AMM liquidity failures or contract execution errors.
 
-## 5. Testing Failed Swaps
+## 6. Testing Failed Swaps
 
-The settlement contract includes the test:
+The settlement contract contains:
 
 `cross_asset_swap_falls_back_to_original_asset_when_router_returns_zero`
 
 This test verifies that:
 
 1. The mock router is configured to return zero.
-2. The escrow caller receives authorization to execute settlement.
-3. The original source asset is available to the settlement flow.
+2. The escrow caller is authorized.
+3. The original source asset is available.
 4. The settlement function executes with a positive minimum output.
 5. The recipient receives the original asset.
 6. The recipient receives no destination asset.
 
-The test also verifies the returned payout amount.
+The test uses a positive minimum output, so the zero router response satisfies the fallback condition.
 
-With the default zero FX fee, the original input amount is returned to the recipient.
+With the default zero FX fee, the recipient receives the full original input amount.
 
-## 6. Security Considerations
+## 7. Security Considerations
 
-The failed-swap fallback is designed to preserve the original payment asset when a swap returns an insufficient output.
+The failed-swap fallback is designed to preserve the original payment asset when the router returns an insufficient output.
 
 The implementation relies on:
 
@@ -194,7 +224,7 @@ The implementation relies on:
 - Soroban transaction atomicity.
 - Correct token balances and transfer authorization.
 
-The mock router is intended for deterministic local testing and does not establish guarantees about the liquidity or reliability of a production AMM.
+The mock router provides deterministic local testing but does not establish guarantees about production AMM liquidity or external contract availability.
 
 ## Related Source Files
 
